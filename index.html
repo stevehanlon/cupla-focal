@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Cúpla Focal</title>
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:wght@400;600;700&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif; background: #f5f4f0; color: #1a1a1a; -webkit-tap-highlight-color: transparent; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes recordPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.6); } 50% { box-shadow: 0 0 0 14px rgba(239, 68, 68, 0); } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback, useRef } = React;
+const APP_VERSION = "1.1.0";
+const VOICE = "ga_UL_anb_piper"; // Ulster
+
+const QUESTIONS = [
+  { n: 1,  text: "Dia duit",                             lang: "ga" },
+  { n: 2,  text: "Cad é mar atá tú?",                    lang: "ga" },
+  { n: 3,  text: "Cad é mar atá an aimsir?",             lang: "ga" },
+  { n: 4,  text: "Cén lá atá ann?",                      lang: "ga" },
+  { n: 5,  text: "Cén aois thú?",                        lang: "ga" },
+  { n: 6,  text: "Cá bhfuil tú i do chónaí?",            lang: "ga" },
+  { n: 7,  text: "An maith leat a bheith ag rith?",      lang: "ga" },
+  { n: 8,  text: "An bhfuil peata agat?",                lang: "ga" },
+  { n: 9,  text: "An bhfuil páistí agat?",               lang: "ga" },
+  { n: 10, text: "An bhfuil deartháir agat?",            lang: "ga" },
+  { n: 11, text: "An bhfuil deirfiúr agat?",             lang: "ga" },
+  { n: 12, text: "Cén phost atá agat?",                  lang: "ga" },
+  { n: 13, text: "An bhfuil tú sásta?",                  lang: "ga" },
+  { n: 14, text: "An raibh tú ar obair inniu?",          lang: "ga" },
+  { n: 15, text: "Déan cuntas go dtí 20",                lang: "ga" },
+  { n: 16, text: "Can you say 5 verbs in the past tense?", lang: "en" },
+];
+
+// ─── AUDIO CONTEXT + CACHE ───────────────────────────────
+let sharedAudioCtx = null;
+function getAudioCtx() {
+  if (!sharedAudioCtx) sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return sharedAudioCtx;
+}
+function unlockAudio() {
+  const ctx = getAudioCtx();
+  if (ctx.state === "suspended") ctx.resume();
+  const silentBuf = ctx.createBuffer(1, 1, ctx.sampleRate);
+  const silentSrc = ctx.createBufferSource();
+  silentSrc.buffer = silentBuf;
+  silentSrc.connect(ctx.destination);
+  silentSrc.start(0);
+  // Also prime speechSynthesis (iOS needs a user-gesture utterance)
+  try {
+    const u = new SpeechSynthesisUtterance("");
+    window.speechSynthesis.speak(u);
+  } catch {}
+}
+
+const bufferCache = {}; // in-memory decoded AudioBuffers, keyed by voice:text
+const STORAGE_PREFIX = "cupla_";
+function getCachedBase64(key) { try { return localStorage.getItem(STORAGE_PREFIX + key); } catch { return null; } }
+function setCachedBase64(key, b64) {
+  try { localStorage.setItem(STORAGE_PREFIX + key, b64); } catch {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(STORAGE_PREFIX)) keys.push(k);
+    }
+    keys.slice(0, Math.ceil(keys.length / 2)).forEach(k => localStorage.removeItem(k));
+    try { localStorage.setItem(STORAGE_PREFIX + key, b64); } catch {}
+  }
+}
+function b64ToArrayBuffer(b64) {
+  const binary = atob(b64);
+  const buf = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) buf[i] = binary.charCodeAt(i);
+  return buf.buffer;
+}
+
+// ─── IRISH TTS (abair.ie) ────────────────────────────────
+async function fetchAndCacheIrish(text, voiceId = VOICE) {
+  const key = `${voiceId}:${text}`;
+  if (bufferCache[key]) return;
+  const ctx = getAudioCtx();
+  let b64 = getCachedBase64(key);
+  if (!b64) {
+    const cleanText = text.replace(/[\u2026?.!]/g, "").trim();
+    const payload = {
+      synthinput: { text: cleanText, ssml: "string" },
+      voiceparams: { languageCode: "ga-IE", name: voiceId, ssmlGender: "UNSPECIFIED" },
+      audioconfig: { audioEncoding: "LINEAR16", speakingRate: 0.9, pitch: 1, volumeGainDb: 1, htsParams: "string", sampleRateHertz: 0, effectsProfileId: [] },
+      outputType: "JSON"
+    };
+    const resp = await fetch("https://api.abair.ie/v3/synthesis", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+    });
+    if (!resp.ok) throw new Error(`abair API returned ${resp.status}`);
+    const result = await resp.json();
+    if (!result.audioContent || result.audioContent.length < 100) throw new Error("audio too short");
+    b64 = result.audioContent;
+    setCachedBase64(key, b64);
+  }
+  const arrayBuffer = b64ToArrayBuffer(b64);
+  const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+  bufferCache[key] = audioBuffer;
+}
+
+let currentSource = null;
+async function playIrish(text, voiceId = VOICE) {
+  await fetchAndCacheIrish(text, voiceId);
+  const ctx = getAudioCtx();
+  if (ctx.state === "suspended") await ctx.resume();
+  if (currentSource) { try { currentSource.stop(); } catch {} currentSource = null; }
+  return new Promise((resolve) => {
+    const source = ctx.createBufferSource();
+    source.buffer = bufferCache[`${voiceId}:${text}`];
+    source.connect(ctx.destination);
+    source.onended = () => { if (currentSource === source) currentSource = null; resolve(); };
+    currentSource = source;
+    source.start(0);
+  });
+}
+
+// ─── ENGLISH TTS (browser speechSynthesis) ───────────────
+function playEnglish(text) {
+  return new Promise((resolve) => {
+    try { window.speechSynthesis.cancel(); } catch {}
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "en-GB";
+    u.rate = 0.9;
+    u.onend = () => resolve();
+    u.onerror = () => resolve();
+    window.speechSynthesis.speak(u);
+  });
+}
+
+function playQuestion(q) {
+  return q.lang === "ga" ? playIrish(q.text) : playEnglish(q.text);
+}
+
+// ─── STT (abair recognition) ─────────────────────────────
+function pickMime() {
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/ogg;codecs=opus",
+    "audio/webm",
+    "audio/mp4;codecs=mp4a.40.2",
+    "audio/mp4",
+    "audio/wav",
+  ];
+  for (const m of candidates) {
+    if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return "";
+}
+
+// Convert a recorded blob to a 16-bit PCM WAV Blob (mono, 16 kHz) via Web Audio.
+async function blobToWav(blob) {
+  const arrayBuf = await blob.arrayBuffer();
+  // Use a fresh OfflineAudioContext after decoding with a regular context
+  const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
+  let audioBuffer;
+  try {
+    audioBuffer = await decodeCtx.decodeAudioData(arrayBuf.slice(0));
+  } finally {
+    try { decodeCtx.close(); } catch {}
+  }
+  const targetRate = 16000;
+  const numChannels = 1;
+  const offline = new OfflineAudioContext(numChannels, Math.ceil(audioBuffer.duration * targetRate), targetRate);
+  const src = offline.createBufferSource();
+  src.buffer = audioBuffer;
+  src.connect(offline.destination);
+  src.start(0);
+  const rendered = await offline.startRendering();
+  const samples = rendered.getChannelData(0);
+  // Encode 16-bit PCM WAV
+  const bytesPerSample = 2;
+  const dataSize = samples.length * bytesPerSample;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+  const writeStr = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);          // PCM chunk size
+  view.setUint16(20, 1, true);           // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * numChannels * bytesPerSample, true);
+  view.setUint16(32, numChannels * bytesPerSample, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++) {
+    let s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+function useSTT() {
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const mediaRecorder = useRef(null);
+  const streamRef = useRef(null);
+  const chunks = useRef([]);
+  const mimeRef = useRef("");
+
+  const start = useCallback(async () => {
+    if (!streamRef.current || !streamRef.current.active) {
+      streamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    const mime = pickMime();
+    mimeRef.current = mime;
+    const mr = mime ? new MediaRecorder(streamRef.current, { mimeType: mime }) : new MediaRecorder(streamRef.current);
+    chunks.current = [];
+    mr.ondataavailable = (e) => { if (e.data.size > 0) chunks.current.push(e.data); };
+    mediaRecorder.current = mr;
+    mr.start();
+    setRecording(true);
+  }, []);
+
+  const stop = useCallback(() => {
+    if (!mediaRecorder.current || mediaRecorder.current.state !== "recording") return Promise.resolve({ transcript: null });
+    return new Promise((resolve) => {
+      mediaRecorder.current.onstop = async () => {
+        setRecording(false);
+        setTranscribing(true);
+        const recordedMime = mimeRef.current || mediaRecorder.current.mimeType || "audio/webm";
+        const rawBlob = new Blob(chunks.current, { type: recordedMime });
+        console.log("[STT] recorded", { mime: recordedMime, size: rawBlob.size });
+
+        let wavBlob = null;
+        try {
+          wavBlob = await blobToWav(rawBlob);
+          console.log("[STT] wav", { size: wavBlob.size });
+        } catch (e) {
+          console.warn("[STT] wav conversion failed, sending raw:", e.message);
+        }
+
+        const fileToSend = wavBlob || rawBlob;
+        const filename = wavBlob ? "recording.wav" : "recording" + (recordedMime.includes("mp4") ? ".m4a" : ".webm");
+
+        try {
+          const form = new FormData();
+          form.append("file", fileToSend, filename);
+          form.append("captpunct", "true");
+          const resp = await fetch("https://recognition.abair.ie/v3-5/transcribe", { method: "POST", body: form });
+          const bodyText = await resp.text();
+          console.log("[STT] response", resp.status, bodyText);
+          if (!resp.ok) throw new Error(`recognition API returned ${resp.status}: ${bodyText.slice(0, 100)}`);
+          let data;
+          try { data = JSON.parse(bodyText); } catch { throw new Error(`non-JSON response: ${bodyText.slice(0, 100)}`); }
+          const transcript = (data.transcription || data.text || "").trim();
+          setTranscribing(false);
+          resolve({ transcript, debug: { mime: recordedMime, rawSize: rawBlob.size, wavSize: wavBlob ? wavBlob.size : null, raw: bodyText.slice(0, 300) } });
+        } catch (err) {
+          setTranscribing(false);
+          resolve({ transcript: null, error: err.message, debug: { mime: recordedMime, rawSize: rawBlob.size } });
+        }
+      };
+      mediaRecorder.current.stop();
+    });
+  }, []);
+
+  const cancel = useCallback(() => {
+    if (mediaRecorder.current && mediaRecorder.current.state === "recording") {
+      mediaRecorder.current.onstop = null;
+      mediaRecorder.current.stop();
+    }
+    chunks.current = [];
+    setRecording(false);
+  }, []);
+
+  return { recording, transcribing, start, stop, cancel };
+}
+
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// ─── ICONS ───────────────────────────────────────────────
+const Speaker = ({ size = 18, animated = false }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={animated ? { animation: "pulse 0.8s ease-in-out infinite" } : {}}>
+    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+  </svg>
+);
+const Mic = ({ size = 22 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>
+  </svg>
+);
+const Stop = ({ size = 22 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+);
+const Spinner = ({ size = 18 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ animation: "spin 0.8s linear infinite" }}>
+    <path d="M12 2 a10 10 0 0 1 10 10" strokeLinecap="round"/>
+  </svg>
+);
+
+// ─── START VIEW ──────────────────────────────────────────
+function StartView({ prefetch, onStart, showQuestion, setShowQuestion }) {
+  const ready = prefetch.loaded >= prefetch.total;
+  const pct = Math.round((prefetch.loaded / prefetch.total) * 100);
+  return (
+    <div style={S.card}>
+      <div style={{ textAlign: "center", marginBottom: 24 }}>
+        <h1 style={S.title}>Cúpla Focal</h1>
+        <p style={S.subtitle}>16 questions · Ulster dialect</p>
+      </div>
+
+      <label style={S.checkRow}>
+        <input type="checkbox" checked={showQuestion} onChange={e => setShowQuestion(e.target.checked)} style={{ width: 18, height: 18, accentColor: "#2c2c2a" }} />
+        <span>Show question text while playing</span>
+      </label>
+      <p style={S.checkHint}>When off, the question is revealed with your transcript.</p>
+
+      <div style={{ display: "flex", gap: 10, marginTop: 24 }}>
+        <button disabled={!ready} onClick={() => onStart("order")} style={{ ...S.primaryBtn, flex: 1, opacity: ready ? 1 : 0.5 }}>In order</button>
+        <button disabled={!ready} onClick={() => onStart("random")} style={{ ...S.primaryBtn, flex: 1, opacity: ready ? 1 : 0.5 }}>Random</button>
+      </div>
+
+      {!ready && !prefetch.error && (
+        <div style={{ marginTop: 18 }}>
+          <div style={S.progressTrack}><div style={{ ...S.progressFill, width: `${pct}%` }} /></div>
+          <p style={S.progressLabel}>Caching audio… {prefetch.loaded} / {prefetch.total}</p>
+        </div>
+      )}
+      {ready && (
+        <p style={{ ...S.progressLabel, marginTop: 18, color: "#16a34a" }}>✓ All audio cached</p>
+      )}
+      {prefetch.error && (
+        <div style={S.errorBox}>
+          <strong>Prefetch failed:</strong> {prefetch.error}
+          <div style={{ marginTop: 4, fontSize: 12, color: "#b91c1c" }}>You can still start — missing audio will load on demand.</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── QUESTION VIEW ───────────────────────────────────────
+function QuestionView({ question, pos, total, showQuestion, onNext, onQuit, stt }) {
+  // phase: playing | ready | recording | transcribing | done
+  const [phase, setPhase] = useState("playing");
+  const [transcript, setTranscript] = useState(null);
+  const [error, setError] = useState(null);
+  const [debug, setDebug] = useState(null);
+
+  // Auto-play when question changes
+  useEffect(() => {
+    setTranscript(null);
+    setError(null);
+    setPhase("playing");
+    let cancelled = false;
+    playQuestion(question).then(() => {
+      if (!cancelled) setPhase("ready");
+    }).catch(e => {
+      if (!cancelled) { setError("Playback failed: " + e.message); setPhase("ready"); }
+    });
+    return () => { cancelled = true; };
+  }, [question.n]);
+
+  const replay = async () => {
+    if (phase === "playing" || phase === "recording" || phase === "transcribing") return;
+    setPhase("playing");
+    try { await playQuestion(question); } catch (e) { setError("Playback failed: " + e.message); }
+    setPhase(transcript ? "done" : "ready");
+  };
+
+  const startRecord = async () => {
+    setError(null);
+    try { await stt.start(); setPhase("recording"); }
+    catch (e) { setError("Mic access denied. Grant microphone permission and try again."); }
+  };
+
+  const stopRecord = async () => {
+    setPhase("transcribing");
+    const result = await stt.stop();
+    if (result.error) setError("Transcription failed: " + result.error);
+    setTranscript(result.transcript || "(nothing detected)");
+    setDebug(result.debug || null);
+    setPhase("done");
+  };
+
+  const tryAgain = () => {
+    setTranscript(null);
+    setError(null);
+    setDebug(null);
+    setPhase("playing");
+    playQuestion(question).then(() => setPhase("ready")).catch(e => { setError(e.message); setPhase("ready"); });
+  };
+
+  const revealQuestion = showQuestion || phase === "done";
+
+  return (
+    <div>
+      <div style={S.topBar}>
+        <button onClick={onQuit} style={S.linkBtn}>← Quit</button>
+        <span style={S.counter}>Question {pos + 1} / {total}</span>
+      </div>
+
+      <div style={S.progressTrack}><div style={{ ...S.progressFill, width: `${((pos + 1) / total) * 100}%` }} /></div>
+
+      <div style={{ ...S.card, marginTop: 14, textAlign: "center" }}>
+        {revealQuestion ? (
+          <p style={{ ...S.questionText, fontFamily: question.lang === "ga" ? "'Source Serif 4', Georgia, serif" : "'DM Sans', sans-serif" }}>
+            {question.text}
+          </p>
+        ) : (
+          <p style={S.listenHint}>🎧 Listen carefully</p>
+        )}
+        <button onClick={replay} disabled={phase === "playing" || phase === "recording" || phase === "transcribing"} style={{ ...S.secondaryBtn, marginTop: 14 }}>
+          <Speaker size={16} animated={phase === "playing"} />
+          <span>{phase === "playing" ? "Playing…" : "Replay"}</span>
+        </button>
+      </div>
+
+      <div style={{ display: "flex", justifyContent: "center", margin: "28px 0" }}>
+        {phase === "ready" && (
+          <button onClick={startRecord} style={S.micBtn}><Mic size={28} /></button>
+        )}
+        {phase === "recording" && (
+          <button onClick={stopRecord} style={{ ...S.micBtn, background: "#ef4444", animation: "recordPulse 1.4s ease-in-out infinite" }}><Stop size={26} /></button>
+        )}
+        {phase === "transcribing" && (
+          <div style={{ ...S.micBtn, background: "#888", cursor: "default" }}><Spinner size={24} /></div>
+        )}
+        {phase === "done" && (
+          <div style={{ display: "flex", gap: 10 }}>
+            <button onClick={tryAgain} style={S.secondaryBtn}><Mic size={14} /> Try again</button>
+            <button onClick={onNext} style={S.primaryBtn}>{pos + 1 >= total ? "Finish" : "Next →"}</button>
+          </div>
+        )}
+      </div>
+
+      <p style={S.phaseHint}>
+        {phase === "ready" && "Tap the mic when you're ready to answer."}
+        {phase === "recording" && "Recording… tap to stop."}
+        {phase === "transcribing" && "Transcribing…"}
+      </p>
+
+      {transcript && (
+        <div style={S.transcriptCard}>
+          <div style={S.transcriptLabel}>You said</div>
+          <div style={S.transcriptText}>{transcript}</div>
+        </div>
+      )}
+
+      {error && <div style={S.errorBox}>{error}</div>}
+
+      {debug && (
+        <details style={S.debugBox}>
+          <summary style={{ cursor: "pointer", fontSize: 11, color: "#888" }}>debug</summary>
+          <pre style={{ fontSize: 10, color: "#666", marginTop: 6, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+{`mime: ${debug.mime}
+raw: ${debug.rawSize} bytes
+wav: ${debug.wavSize || "n/a"} bytes
+response: ${debug.raw || "(none)"}`}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+// ─── DONE VIEW ───────────────────────────────────────────
+function DoneView({ onRestart }) {
+  return (
+    <div style={{ ...S.card, textAlign: "center", padding: "40px 24px" }}>
+      <div style={{ fontSize: 48, marginBottom: 10 }}>🎉</div>
+      <h2 style={S.title}>Maith thú!</h2>
+      <p style={{ ...S.subtitle, marginBottom: 24 }}>All 16 questions complete.</p>
+      <button onClick={onRestart} style={S.primaryBtn}>Start again</button>
+    </div>
+  );
+}
+
+// ─── APP ─────────────────────────────────────────────────
+function App() {
+  const [phase, setPhase] = useState("start");
+  const [order, setOrder] = useState([]);
+  const [pos, setPos] = useState(0);
+  const [showQuestion, setShowQuestion] = useState(true);
+  const irishQs = QUESTIONS.filter(q => q.lang === "ga");
+  const [prefetch, setPrefetch] = useState({ loaded: 0, total: irishQs.length, error: null });
+  const stt = useSTT();
+
+  // Prefetch all Irish audios on mount
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      let loaded = 0;
+      for (const q of irishQs) {
+        if (cancelled) return;
+        try {
+          await fetchAndCacheIrish(q.text);
+          loaded++;
+          if (!cancelled) setPrefetch(p => ({ ...p, loaded }));
+        } catch (e) {
+          if (!cancelled) setPrefetch(p => ({ ...p, error: `"${q.text}": ${e.message}` }));
+          return;
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  const start = (mode) => {
+    unlockAudio();
+    const idxs = QUESTIONS.map((_, i) => i);
+    setOrder(mode === "random" ? shuffle(idxs) : idxs);
+    setPos(0);
+    setPhase("question");
+  };
+
+  const next = () => {
+    stt.cancel();
+    if (pos + 1 >= order.length) setPhase("done");
+    else setPos(pos + 1);
+  };
+
+  const quit = () => { stt.cancel(); setPhase("start"); };
+  const restart = () => { stt.cancel(); setPos(0); setPhase("start"); };
+
+  return (
+    <div style={S.page}>
+      <div style={{ maxWidth: 560, margin: "0 auto" }}>
+        {phase === "start" && (
+          <StartView prefetch={prefetch} onStart={start} showQuestion={showQuestion} setShowQuestion={setShowQuestion} />
+        )}
+        {phase === "question" && (
+          <QuestionView
+            key={`${order[pos]}-${pos}`}
+            question={QUESTIONS[order[pos]]}
+            pos={pos}
+            total={order.length}
+            showQuestion={showQuestion}
+            onNext={next}
+            onQuit={quit}
+            stt={stt}
+          />
+        )}
+        {phase === "done" && <DoneView onRestart={restart} />}
+      </div>
+      <div style={S.footer}>v{APP_VERSION}</div>
+    </div>
+  );
+}
+
+// ─── STYLES ──────────────────────────────────────────────
+const S = {
+  page: { minHeight: "100vh", padding: "24px 16px 8px", background: "#f5f4f0" },
+  card: { background: "#fff", border: "1px solid #e5e4df", borderRadius: 16, padding: 24 },
+  title: { fontSize: 28, fontWeight: 700, fontFamily: "'Source Serif 4', Georgia, serif", color: "#1a1a1a", marginBottom: 4 },
+  subtitle: { fontSize: 14, color: "#888" },
+  checkRow: { display: "flex", alignItems: "center", gap: 10, fontSize: 15, cursor: "pointer", userSelect: "none" },
+  checkHint: { fontSize: 12, color: "#999", marginTop: 4, marginLeft: 28 },
+  primaryBtn: { display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "12px 20px", background: "#2c2c2a", color: "#fff", border: "none", borderRadius: 10, fontSize: 15, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" },
+  secondaryBtn: { display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 16px", background: "#f0efe8", color: "#2c2c2a", border: "1px solid #d9d7cf", borderRadius: 10, fontSize: 14, fontWeight: 500, cursor: "pointer", fontFamily: "inherit" },
+  linkBtn: { background: "none", border: "none", color: "#666", fontSize: 14, cursor: "pointer", fontFamily: "inherit", padding: 4 },
+  topBar: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 },
+  counter: { fontSize: 13, color: "#888", fontWeight: 500 },
+  progressTrack: { width: "100%", height: 6, background: "#e5e4df", borderRadius: 3, overflow: "hidden" },
+  progressFill: { height: "100%", background: "#2c2c2a", borderRadius: 3, transition: "width 0.3s ease" },
+  progressLabel: { fontSize: 13, color: "#666", textAlign: "center", marginTop: 8 },
+  questionText: { fontSize: 26, fontWeight: 600, color: "#1a1a1a", lineHeight: 1.35, padding: "10px 4px" },
+  listenHint: { fontSize: 18, color: "#999", padding: "20px 4px", fontStyle: "italic" },
+  micBtn: { width: 72, height: 72, borderRadius: "50%", background: "#2c2c2a", color: "#fff", border: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", boxShadow: "0 2px 8px rgba(0,0,0,0.12)" },
+  phaseHint: { textAlign: "center", fontSize: 13, color: "#999", marginBottom: 12, minHeight: 18 },
+  transcriptCard: { marginTop: 16, padding: 16, background: "#fff", border: "1px solid #e5e4df", borderRadius: 12 },
+  transcriptLabel: { fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "#999", marginBottom: 6 },
+  transcriptText: { fontSize: 18, color: "#1a1a1a", fontFamily: "'Source Serif 4', Georgia, serif", lineHeight: 1.4 },
+  errorBox: { marginTop: 14, padding: "10px 14px", borderRadius: 10, background: "#fef2f2", border: "1px solid #fecaca", fontSize: 13, color: "#991b1b" },
+  debugBox: { marginTop: 10, padding: "8px 12px", background: "#f8f7f4", border: "1px solid #e5e4df", borderRadius: 8 },
+  footer: { textAlign: "center", padding: "24px 0 8px", fontSize: 11, color: "#bbb" },
+};
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
